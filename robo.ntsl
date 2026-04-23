@@ -1,0 +1,552 @@
+input 
+  ATR_Period(14);
+  ATR_MAType(2);
+  ATR_Mult(2.8);
+
+  BaseQty(2);
+  MaxQty(7);
+  AddQty(1);
+  PyrTriggerATR(1.2);
+
+  EntryBufferTicks(1);
+
+  StartTime(900);
+  EndTime(1755);
+
+  EntryStartTime(930);
+  EntryEndTime(1700);
+
+  MaxTradesPerDay(4);
+  CooldownBarsAfterLoss(4);
+
+  UseMoneyStop(true);
+  MoneyStopValue(450.0);
+  PointValue(1.0);
+
+  VolFilterMin(0.0010);
+
+  AllowShorts(true);   // <<< NOVO INPUT
+var
+  atr            : Float;
+  ma20           : Float;
+  ema20          : Float;
+  ema72          : Float;
+  buyCond        : Boolean;
+  sellCond       : Boolean;
+  volOK          : Boolean;
+
+  longStop       : Float;
+  shortStop      : Float;
+  dPriceEntry    : Float;
+
+  lastPyrPriceLong  : Float;
+  lastPyrPriceShort : Float;
+  currPos           : Integer;
+  extraQty          : Integer;
+  moneyStopPrice    : Float;
+
+  currDate          : Integer;
+  tradesToday       : Integer;
+  prevPos           : Integer;
+  cooldownBars      : Integer;
+
+  lastEntryPrice    : Float;
+  lastEntryQty      : Integer;
+  lastDirection     : Integer;
+  lastTradePnL      : Float;
+begin
+  // CONTROLE DE DIA
+  if currDate = 0 then
+  begin
+    currDate       := Date;
+    tradesToday    := 0;
+    prevPos        := 0;
+    cooldownBars   := 0;
+    lastEntryPrice := 0;
+    lastEntryQty   := 0;
+    lastDirection  := 0;
+  end;
+
+  if Date <> currDate then
+  begin
+    currDate    := Date;
+    tradesToday := 0;
+  end;
+
+  if cooldownBars > 0 then
+    cooldownBars := cooldownBars - 1;
+
+  // INDICADORES
+  atr   := AvgTrueRange(ATR_Period, ATR_MAType);
+  ma20  := SMA(20);
+  ema20 := XAverage(Close, 20);
+  ema72 := XAverage(Close, 72);
+
+  if Close > 0 then
+    volOK := (atr / Close) >= VolFilterMin
+  else
+    volOK := false;
+
+  // CONDIÇÕES (TENDÊNCIA + VOL)
+  buyCond  :=
+    volOK and
+    (Close > ema20) and (ema20 > ema72) and
+    (Close > Highest(High, 30)[1]);
+
+  sellCond :=
+    volOK and
+    AllowShorts and                    // <<< TRAVA VENDAS AQUI
+    (Close < ema20) and (ema20 < ema72) and
+    (Close < Lowest(Low, 30)[1]);
+
+  // JANELA GERAL
+  if (Time < StartTime) or (Time > EndTime) then
+  begin
+    if not HasPosition then
+    begin
+      longStop           := 0;
+      shortStop          := 0;
+      lastPyrPriceLong   := 0;
+      lastPyrPriceShort  := 0;
+    end;
+  end;
+
+  currPos := Position;
+
+  // DETECTAR FECHAMENTO DE TRADE
+  if (prevPos <> 0) and (currPos = 0) then
+  begin
+    tradesToday := tradesToday + 1;
+
+    if (lastEntryQty > 0) and (PointValue > 0) and (lastDirection <> 0) then
+    begin
+      lastTradePnL := (Close - lastEntryPrice) * PointValue * lastDirection * lastEntryQty;
+
+      if lastTradePnL < 0 then
+        cooldownBars := CooldownBarsAfterLoss;
+    end;
+
+    lastEntryQty   := 0;
+    lastDirection  := 0;
+    lastEntryPrice := 0;
+  end;
+
+  // ENTRADA INICIAL
+  if not HasPosition then
+  begin
+    if (Time >= EntryStartTime) and (Time <= EntryEndTime) and
+       (tradesToday < MaxTradesPerDay) and
+       (cooldownBars = 0) then
+    begin
+      dPriceEntry := EntryBufferTicks * MinPriceIncrement;
+
+      if buyCond then
+      begin
+        if BaseQty > 0 then
+        begin
+          BuyLimit(Close + dPriceEntry, BaseQty);
+          lastEntryPrice := Close + dPriceEntry;
+          lastEntryQty   := BaseQty;
+          lastDirection  := 1;
+        end;
+      end
+      else if sellCond then
+      begin
+        if BaseQty > 0 then
+        begin
+          SellShortLimit(Close - dPriceEntry, BaseQty);
+          lastEntryPrice := Close - dPriceEntry;
+          lastEntryQty   := BaseQty;
+          lastDirection  := -1;
+        end;
+      end;
+    end;
+  end;
+
+  currPos := Position;
+
+  // LONG + PIRÂMIDE
+  if IsBought then
+  begin
+    if lastPyrPriceLong = 0 then
+      lastPyrPriceLong := BuyPrice;
+
+    if longStop = 0 then
+      longStop := BuyPrice - (atr * ATR_Mult);
+
+    if (Close - BuyPrice) > (0.5 * atr) then
+    begin
+      if (Close - (atr * ATR_Mult)) > longStop then
+        longStop := Close - (atr * ATR_Mult);
+    end;
+
+    if UseMoneyStop and (PointValue > 0) and (currPos > 0) then
+    begin
+      moneyStopPrice := BuyPrice - (MoneyStopValue / (PointValue * currPos));
+      if moneyStopPrice > longStop then
+        longStop := moneyStopPrice;
+    end;
+
+    if (currPos < MaxQty) and ((Close - lastPyrPriceLong) >= (PyrTriggerATR * atr)) then
+    begin
+      extraQty := AddQty;
+
+      if (currPos + extraQty > MaxQty) then
+        extraQty := MaxQty - currPos;
+
+      if extraQty > 0 then
+      begin
+        BuyAtMarket(extraQty);
+
+        if lastDirection = 1 then
+        begin
+          lastEntryPrice := (lastEntryPrice * lastEntryQty + Close * extraQty) /
+                            (lastEntryQty + extraQty);
+          lastEntryQty   := lastEntryQty + extraQty;
+        end;
+
+        lastPyrPriceLong := Close;
+      end;
+    end;
+
+    SellToCoverStop(longStop,
+                    longStop - (30 * MinPriceIncrement),
+                    BuyPosition);
+  end
+
+  // SHORT + PIRÂMIDE
+  else if IsSold then
+  begin
+    if lastPyrPriceShort = 0 then
+      lastPyrPriceShort := SellPrice;
+
+    if shortStop = 0 then
+      shortStop := SellPrice + (atr * ATR_Mult);
+
+    if (SellPrice - Close) > (0.5 * atr) then
+    begin
+      if (Close + (atr * ATR_Mult)) < shortStop then
+        shortStop := Close + (atr * ATR_Mult);
+    end;
+
+    if UseMoneyStop and (PointValue > 0) and (-currPos > 0) then
+    begin
+      moneyStopPrice := SellPrice + (MoneyStopValue / (PointValue * (-currPos)));
+
+      if moneyStopPrice < shortStop then
+        shortStop := moneyStopPrice;
+    end;
+
+    if (-currPos < MaxQty) and ((lastPyrPriceShort - Close) >= (PyrTriggerATR * atr)) then
+    begin
+      extraQty := AddQty;
+
+      if ((-currPos) + extraQty > MaxQty) then
+        extraQty := MaxQty - (-currPos);
+
+      if extraQty > 0 then
+      begin
+        SellShortAtMarket(extraQty);
+
+        if lastDirection = -1 then
+        begin
+          lastEntryPrice := (lastEntryPrice * lastEntryQty + Close * extraQty) /
+                            (lastEntryQty + extraQty);
+          lastEntryQty   := lastEntryQty + extraQty;
+        end;
+
+        lastPyrPriceShort := Close;
+      end;
+    end;
+
+    BuyToCoverStop(shortStop,
+                   shortStop + (30 * MinPriceIncrement),
+                   SellPosition);
+  end
+  else
+  begin
+    longStop          := 0;
+    shortStop         := 0;
+    lastPyrPriceLong  := 0;
+    lastPyrPriceShort := 0;
+  end;
+
+  prevPos := currPos;
+end;
+
+
+input
+  ATR_Period(14);
+  ATR_MAType(2);
+  ATR_Mult(2.8);
+
+  BaseQty(2);
+  MaxQty(7);
+  AddQty(1);
+  PyrTriggerATR(1.2);
+
+  EntryBufferTicks(1);
+
+  StartTime(900);
+  EndTime(1755);
+
+  EntryStartTime(930);
+  EntryEndTime(1700);
+
+  MaxTradesPerDay(4);
+  CooldownBarsAfterLoss(4);
+
+  UseMoneyStop(true);
+  MoneyStopValue(450.0);
+  PointValue(1.0);
+
+  VolFilterMin(0.0010);
+
+  AllowShorts(true);   // <<< NOVO INPUT
+var
+  atr            : Float;
+  ma20           : Float;
+  ema20          : Float;
+  ema72          : Float;
+  buyCond        : Boolean;
+  sellCond       : Boolean;
+  volOK          : Boolean;
+
+  longStop       : Float;
+  shortStop      : Float;
+  dPriceEntry    : Float;
+
+  lastPyrPriceLong  : Float;
+  lastPyrPriceShort : Float;
+  currPos           : Integer;
+  extraQty          : Integer;
+  moneyStopPrice    : Float;
+
+  currDate          : Integer;
+  tradesToday       : Integer;
+  prevPos           : Integer;
+  cooldownBars      : Integer;
+
+  lastEntryPrice    : Float;
+  lastEntryQty      : Integer;
+  lastDirection     : Integer;
+  lastTradePnL      : Float;
+begin
+  // CONTROLE DE DIA
+  if currDate = 0 then
+  begin
+    currDate       := Date;
+    tradesToday    := 0;
+    prevPos        := 0;
+    cooldownBars   := 0;
+    lastEntryPrice := 0;
+    lastEntryQty   := 0;
+    lastDirection  := 0;
+  end;
+
+  if Date <> currDate then
+  begin
+    currDate    := Date;
+    tradesToday := 0;
+  end;
+
+  if cooldownBars > 0 then
+    cooldownBars := cooldownBars - 1;
+
+  // INDICADORES
+  atr   := AvgTrueRange(ATR_Period, ATR_MAType);
+  ma20  := SMA(20);
+  ema20 := XAverage(Close, 20);
+  ema72 := XAverage(Close, 72);
+
+  if Close > 0 then
+    volOK := (atr / Close) >= VolFilterMin
+  else
+    volOK := false;
+
+  // CONDIÇÕES (TENDÊNCIA + VOL)
+  buyCond  :=
+    volOK and
+    (Close > ema20) and (ema20 > ema72) and
+    (Close > Highest(High, 30)[1]);
+
+  sellCond :=
+    volOK and
+    AllowShorts and                    // <<< TRAVA VENDAS AQUI
+    (Close < ema20) and (ema20 < ema72) and
+    (Close < Lowest(Low, 30)[1]);
+
+  // JANELA GERAL
+  if (Time < StartTime) or (Time > EndTime) then
+  begin
+    if not HasPosition then
+    begin
+      longStop           := 0;
+      shortStop          := 0;
+      lastPyrPriceLong   := 0;
+      lastPyrPriceShort  := 0;
+    end;
+  end;
+
+  currPos := Position;
+
+  // DETECTAR FECHAMENTO DE TRADE
+  if (prevPos <> 0) and (currPos = 0) then
+  begin
+    tradesToday := tradesToday + 1;
+
+    if (lastEntryQty > 0) and (PointValue > 0) and (lastDirection <> 0) then
+    begin
+      lastTradePnL := (Close - lastEntryPrice) * PointValue * lastDirection * lastEntryQty;
+
+      if lastTradePnL < 0 then
+        cooldownBars := CooldownBarsAfterLoss;
+    end;
+
+    lastEntryQty   := 0;
+    lastDirection  := 0;
+    lastEntryPrice := 0;
+  end;
+
+  // ENTRADA INICIAL
+  if not HasPosition then
+  begin
+    if (Time >= EntryStartTime) and (Time <= EntryEndTime) and
+       (tradesToday < MaxTradesPerDay) and
+       (cooldownBars = 0) then
+    begin
+      dPriceEntry := EntryBufferTicks * MinPriceIncrement;
+
+      if buyCond then
+      begin
+        if BaseQty > 0 then
+        begin
+          BuyLimit(Close + dPriceEntry, BaseQty);
+          lastEntryPrice := Close + dPriceEntry;
+          lastEntryQty   := BaseQty;
+          lastDirection  := 1;
+        end;
+      end
+      else if sellCond then
+      begin
+        if BaseQty > 0 then
+        begin
+          SellShortLimit(Close - dPriceEntry, BaseQty);
+          lastEntryPrice := Close - dPriceEntry;
+          lastEntryQty   := BaseQty;
+          lastDirection  := -1;
+        end;
+      end;
+    end;
+  end;
+
+  currPos := Position;
+
+  // LONG + PIRÂMIDE
+  if IsBought then
+  begin
+    if lastPyrPriceLong = 0 then
+      lastPyrPriceLong := BuyPrice;
+
+    if longStop = 0 then
+      longStop := BuyPrice - (atr * ATR_Mult);
+
+    if (Close - BuyPrice) > (0.5 * atr) then
+    begin
+      if (Close - (atr * ATR_Mult)) > longStop then
+        longStop := Close - (atr * ATR_Mult);
+    end;
+
+    if UseMoneyStop and (PointValue > 0) and (currPos > 0) then
+    begin
+      moneyStopPrice := BuyPrice - (MoneyStopValue / (PointValue * currPos));
+      if moneyStopPrice > longStop then
+        longStop := moneyStopPrice;
+    end;
+
+    if (currPos < MaxQty) and ((Close - lastPyrPriceLong) >= (PyrTriggerATR * atr)) then
+    begin
+      extraQty := AddQty;
+
+      if (currPos + extraQty > MaxQty) then
+        extraQty := MaxQty - currPos;
+
+      if extraQty > 0 then
+      begin
+        BuyAtMarket(extraQty);
+
+        if lastDirection = 1 then
+        begin
+          lastEntryPrice := (lastEntryPrice * lastEntryQty + Close * extraQty) /
+                            (lastEntryQty + extraQty);
+          lastEntryQty   := lastEntryQty + extraQty;
+        end;
+
+        lastPyrPriceLong := Close;
+      end;
+    end;
+
+    SellToCoverStop(longStop,
+                    longStop - (30 * MinPriceIncrement),
+                    BuyPosition);
+  end
+
+  // SHORT + PIRÂMIDE
+  else if IsSold then
+  begin
+    if lastPyrPriceShort = 0 then
+      lastPyrPriceShort := SellPrice;
+
+    if shortStop = 0 then
+      shortStop := SellPrice + (atr * ATR_Mult);
+
+    if (SellPrice - Close) > (0.5 * atr) then
+    begin
+      if (Close + (atr * ATR_Mult)) < shortStop then
+        shortStop := Close + (atr * ATR_Mult);
+    end;
+
+    if UseMoneyStop and (PointValue > 0) and (-currPos > 0) then
+    begin
+      moneyStopPrice := SellPrice + (MoneyStopValue / (PointValue * (-currPos)));
+
+      if moneyStopPrice < shortStop then
+        shortStop := moneyStopPrice;
+    end;
+
+    if (-currPos < MaxQty) and ((lastPyrPriceShort - Close) >= (PyrTriggerATR * atr)) then
+    begin
+      extraQty := AddQty;
+
+      if ((-currPos) + extraQty > MaxQty) then
+        extraQty := MaxQty - (-currPos);
+
+      if extraQty > 0 then
+      begin
+        SellShortAtMarket(extraQty);
+
+        if lastDirection = -1 then
+        begin
+          lastEntryPrice := (lastEntryPrice * lastEntryQty + Close * extraQty) /
+                            (lastEntryQty + extraQty);
+          lastEntryQty   := lastEntryQty + extraQty;
+        end;
+
+        lastPyrPriceShort := Close;
+      end;
+    end;
+
+    BuyToCoverStop(shortStop,
+                   shortStop + (30 * MinPriceIncrement),
+                   SellPosition);
+  end
+  else
+  begin
+    longStop          := 0;
+    shortStop         := 0;
+    lastPyrPriceLong  := 0;
+    lastPyrPriceShort := 0;
+  end;
+
+  prevPos := currPos;
+end;
